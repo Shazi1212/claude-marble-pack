@@ -1,0 +1,160 @@
+"""Turn any photo into a portrait made of falling glass marbles.
+
+    python3 marble_portrait.py my-photo.jpg            -> my-photo-marbles.png  (the finished picture, a few seconds)
+    python3 marble_portrait.py my-photo.jpg --video    -> also my-photo-marbles.mp4 (the marbles falling, 24 s)
+
+Options: --cols 84 (marbles across; more = sharper, slower), --glass 24 (colours of glass), --seconds 24.
+Needs Python 3 with numpy and pillow (pip install numpy pillow); --video also needs ffmpeg.
+
+How it works: the photo is cut to the board and softened to the size of one marble. Every resting place on the
+board gets the colour of the photo under it, matched to a small set of glass colours. Then the marbles are dropped
+in an order where a marble only lands once the two under it are there, so the picture grows from the floor up.
+Each marble knows its place before it falls: the picture is aimed, not found.
+"""
+import argparse, math, os, subprocess, sys
+import numpy as np
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+W, H, FPS = 1080, 1920, 30
+NIGHT = (7, 9, 14)
+X0, Y0, BW, BH = 40, 230, 1000, 1500
+GRAVITY, RELEASE_Y, BOUNCE = 2600.0, 120.0, 0.24
+
+
+def read_photo(path):
+    im = ImageOps.exif_transpose(Image.open(path)).convert('RGB')
+    k = max(BW / im.width, BH / im.height)
+    im = im.resize((math.ceil(im.width * k), math.ceil(im.height * k)), Image.LANCZOS)
+    x, y = (im.width - BW) // 2, (im.height - BH) // 2
+    im = im.crop((x, y, x + BW, y + BH))
+    return ImageEnhance.Color(ImageEnhance.Contrast(im).enhance(1.12)).enhance(1.18)
+
+
+def places(cols):
+    D = BW / cols; R = D / 2; ROW = D * math.sqrt(3) / 2
+    out, k = [], 0
+    while Y0 + BH - R - k * ROW - R >= Y0:
+        cy = Y0 + BH - R - k * ROW
+        for j in range(cols if k % 2 == 0 else cols - 1):
+            out.append((X0 + R + j * D + (R if k % 2 else 0), cy, k, j))
+        k += 1
+    return np.array(out), R
+
+
+def colours(im, P, R, glass):
+    soft = np.asarray(im.filter(ImageFilter.GaussianBlur(R * .84)), dtype=np.float32)
+    px = soft[np.clip((P[:, 1] - Y0).astype(int), 0, BH - 1), np.clip((P[:, 0] - X0).astype(int), 0, BW - 1)]
+    q = Image.fromarray(px.astype(np.uint8)[None]).quantize(glass, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    return np.asarray(q)[0], np.array(q.getpalette()[:glass * 3]).reshape(-1, 3)
+
+
+def order(P, cols, rng):
+    row, col = P[:, 2].astype(int), P[:, 3].astype(int)
+    index = {(r, c): i for i, (r, c) in enumerate(zip(row, col))}
+    hill = np.convolve(rng.normal(size=cols + 40), np.ones(17) / 17, 'same')[20:20 + cols] * 22
+    key = np.zeros(len(P))
+    for i in np.argsort(row, kind='stable'):
+        r, c = row[i], col[i]
+        k = r + hill[min(c, cols - 1)] + rng.random() * 2.2
+        if r:
+            under = [(r - 1, c), (r - 1, c + 1)] if r % 2 else [(r - 1, c - 1), (r - 1, c)]
+            k = max([k] + [key[index[u]] + .04 for u in under if u in index])
+        key[i] = k
+    return np.argsort(key, kind='stable')
+
+
+def sprite(rgb, r):
+    s, ss = int(math.ceil(r * 2)) + 2, 4
+    y, x = (np.mgrid[0:s * ss, 0:s * ss] + .5) / ss - s / 2
+    d = np.hypot(x, y) / r
+    a = np.clip((1 - d) * r * 1.2, 0, 1)
+    shade = .62 + .5 * np.clip(1 - np.hypot(x + r * .28, y + r * .3) / (r * 1.45), 0, 1)
+    spec = np.exp(-(np.hypot(x + r * .36, y + r * .38) / (r * .26)) ** 2) * .75
+    rim = np.clip((d - .72) / .28, 0, 1) * .3
+    c = np.clip(np.array(rgb, np.float32)[None, None] * (shade - rim)[..., None] + 255 * spec[..., None], 0, 255)
+    f = lambda m: m.reshape(s, ss, s, ss, -1).mean((1, 3))
+    return f(c * a[..., None]), f(a[..., None])
+
+
+def stamp(canvas, spr, x, y, alpha=1.0):
+    c, a = spr
+    s = c.shape[0]
+    x0, y0 = int(round(x - s / 2)), int(round(y - s / 2))
+    xa, ya, xb, yb = max(x0, 0), max(y0, 0), min(x0 + s, canvas.shape[1]), min(y0 + s, canvas.shape[0])
+    if xa >= xb or ya >= yb: return
+    aa = a[ya - y0:yb - y0, xa - x0:xb - x0] * alpha
+    canvas[ya:yb, xa:xb] = canvas[ya:yb, xa:xb] * (1 - aa) + c[ya - y0:yb - y0, xa - x0:xb - x0] * alpha
+
+
+def backdrop():
+    y, x = np.mgrid[0:H, 0:W].astype(np.float32)
+    g = 1 - np.clip(np.hypot((x - 540) / 900, (y - 980) / 1300), 0, 1)
+    img = np.array(NIGHT, np.float32)[None, None] + g[..., None] * np.array([16, 19, 28], np.float32)
+    inside = (x > X0 - 6) & (x < X0 + BW + 6) & (y > Y0 - 40) & (y < Y0 + BH + 6)
+    img[inside] *= .62
+    img[inside & ((x < X0 - 2) | (x > X0 + BW + 2) | (y > Y0 + BH + 2))] = (70, 78, 96)
+    return img
+
+
+def save(img, path):
+    Image.fromarray(np.clip(img, 0, 255).astype(np.uint8)).save(path)
+
+
+def video(P, col, spr, R, out, seconds, rng):
+    n = len(P)
+    s = np.linspace(0, 1, n)
+    T = .5 + (seconds - 2.5) * (s ** .55)                    # slow start, then the rain
+    fall = np.sqrt(2 * (P[:, 1] - RELEASE_Y) / GRAVITY)
+    drift = rng.normal(0, 5, n)
+    done = T + 2 * GRAVITY * fall * BOUNCE / GRAVITY * (1 + BOUNCE)
+    start = T - fall
+    ff = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}',
+                           '-r', str(FPS), '-i', '-', '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p', out],
+                          stdin=subprocess.PIPE)
+    still = backdrop()
+    oa, ob = np.argsort(done), np.argsort(start)
+    a = b = 0; live = set()
+    for f in range(int(seconds * FPS)):
+        t = f / FPS
+        while b < n and start[ob[b]] <= t: live.add(int(ob[b])); b += 1
+        while a < n and done[oa[a]] <= t:
+            i = int(oa[a]); live.discard(i); a += 1; stamp(still, spr[col[i]], P[i, 0], P[i, 1])
+        frame = still.copy()
+        for i in live:
+            if t < T[i]:
+                u = T[i] - t; y = P[i, 1] - .5 * GRAVITY * u * (2 * fall[i] - u)
+            else:
+                v, u, y = GRAVITY * fall[i], t - T[i], P[i, 1]
+                for _ in range(2):
+                    v *= BOUNCE; d = 2 * v / GRAVITY
+                    if u < d: y = P[i, 1] - (v * u - .5 * GRAVITY * u * u); break
+                    u -= d
+            stamp(frame, spr[col[i]], P[i, 0] + drift[i] * max(0., min(1., (T[i] - t) / .5)), y)
+        ff.stdin.write(np.clip(frame, 0, 255).astype(np.uint8).tobytes())
+        if f % (FPS * 4) == 0: print(f'{t:.0f}s of {seconds:.0f}s', flush=True)
+    ff.stdin.close(); ff.wait()
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Any photo as a portrait of falling marbles.')
+    ap.add_argument('photo'); ap.add_argument('--video', action='store_true')
+    ap.add_argument('--cols', type=int, default=84); ap.add_argument('--glass', type=int, default=24)
+    ap.add_argument('--seconds', type=float, default=24.0)
+    o = ap.parse_args()
+    base = os.path.splitext(o.photo)[0] + '-marbles'
+    rng = np.random.default_rng(7)
+    P, R = places(o.cols)
+    col, pal = colours(read_photo(o.photo), P, R, o.glass)
+    spr = [sprite(c, R * .97) for c in pal]
+    img = backdrop()
+    for i in range(len(P)): stamp(img, spr[col[i]], P[i, 0], P[i, 1])
+    save(img, base + '.png')
+    print(f'{len(P):,} marbles, {o.glass} colours of glass -> {base}.png')
+    if o.video:
+        k = order(P, o.cols, rng)
+        video(P[k], col[k], spr, R, base + '.mp4', o.seconds, rng)
+        print('->', base + '.mp4')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
