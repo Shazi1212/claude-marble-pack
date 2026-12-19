@@ -3,7 +3,8 @@
     python3 marble_portrait.py my-photo.jpg            -> my-photo-marbles.png  (the finished picture, a few seconds)
     python3 marble_portrait.py my-photo.jpg --video    -> also my-photo-marbles.mp4 (the marbles falling, 24 s)
 
-Options: --cols 84 (marbles across; more = sharper, slower), --glass 24 (colours of glass), --seconds 24.
+Options: --cols 84 (marbles across; more = sharper, slower), --glass 24 (colours of glass), --seconds 24,
+         --face (macOS: centre on the face, make it big, and spend more colours on skin), --bright 1.15.
 Needs Python 3 with numpy and pillow (pip install numpy pillow); --video also needs ffmpeg.
 
 How it works: the photo is cut to the board and softened to the size of one marble. Every resting place on the
@@ -21,13 +22,58 @@ X0, Y0, BW, BH = 40, 230, 1000, 1500
 GRAVITY, RELEASE_Y, BOUNCE = 2600.0, 120.0, 0.24
 
 
-def read_photo(path):
+FACE_SWIFT = r"""
+import Vision; import AppKit
+let u = URL(fileURLWithPath: CommandLine.arguments[1])
+guard let img = NSImage(contentsOf: u), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { exit(1) }
+let r = VNDetectFaceRectanglesRequest()
+try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([r])
+for f in (r.results ?? []) { let b = f.boundingBox; print(b.minX, 1 - b.maxY, b.width, b.height) }
+"""
+
+
+def find_face(im):
+    """Biggest face as (x, y, w, h) in pixels, using the face finder built into macOS. None elsewhere."""
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            src, pic = os.path.join(d, 'face.swift'), os.path.join(d, 'pic.jpg')
+            open(src, 'w').write(FACE_SWIFT); im.save(pic, quality=90)
+            out = subprocess.run(['swift', src, pic], capture_output=True, text=True, timeout=120).stdout.split()
+    except Exception:
+        return None
+    boxes = [tuple(map(float, out[i:i + 4])) for i in range(0, len(out) - 3, 4)]
+    if not boxes: return None
+    x, y, w, h = max(boxes, key=lambda b: b[2] * b[3])
+    return x * im.width, y * im.height, w * im.width, h * im.height
+
+
+def read_photo(path, face=False, bright=1.0):
+    """The photo cut to the board. With face=True the crop is centred on the face, which fills about 40% of the width."""
     im = ImageOps.exif_transpose(Image.open(path)).convert('RGB')
+    box = None
+    if face:
+        f = find_face(im.resize((im.width * 1600 // max(im.size), im.height * 1600 // max(im.size))))
+        if f:
+            k0 = max(im.size) / 1600
+            fx, fy, fw, fh = (v * k0 for v in f)
+            cw = min(im.width, im.height * BW / BH, fw / .40)                  # crop width in photo pixels
+            ch = cw * BH / BW
+            cx = min(max(fx + fw / 2 - cw / 2, 0), im.width - cw)
+            cy = min(max(fy + fh / 2 - ch * .36, 0), im.height - ch)       # eyes a bit above the middle
+            im = im.crop((int(cx), int(cy), int(cx + cw), int(cy + ch)))
+            s = BW / cw
+            box = ((fx - cx) * s, (fy - cy) * s, fw * s, fh * s)
+            print('face found, crop centred on it')
+        else:
+            print('no face found, using the middle of the photo')
     k = max(BW / im.width, BH / im.height)
     im = im.resize((math.ceil(im.width * k), math.ceil(im.height * k)), Image.LANCZOS)
     x, y = (im.width - BW) // 2, (im.height - BH) // 2
     im = im.crop((x, y, x + BW, y + BH))
-    return ImageEnhance.Color(ImageEnhance.Contrast(im).enhance(1.12)).enhance(1.18)
+    if box: box = (box[0] - x, box[1] - y, box[2], box[3])
+    im = ImageEnhance.Brightness(im).enhance(bright)
+    return ImageEnhance.Color(ImageEnhance.Contrast(im).enhance(1.08)).enhance(1.0), box
 
 
 def places(cols):
@@ -41,11 +87,39 @@ def places(cols):
     return np.array(out), R
 
 
-def colours(im, P, R, glass):
-    soft = np.asarray(im.filter(ImageFilter.GaussianBlur(R * .84)), dtype=np.float32)
+def colours(im, P, R, glass, face=None, fix=True):
+    """One colour per marble from the photo under it, matched to `glass` colours of glass.
+    face: the palette spends more of its colours on the face, so skin gets more tones.
+    fix: glass colours are corrected so a marble, with its shading, highlight and the dark gaps around it,
+    looks on average like the photo did (otherwise the picture comes out about a third too dark and grey)."""
+    soft = np.asarray(im.filter(ImageFilter.GaussianBlur(R * .6)), dtype=np.float32)
     px = soft[np.clip((P[:, 1] - Y0).astype(int), 0, BH - 1), np.clip((P[:, 0] - X0).astype(int), 0, BW - 1)]
-    q = Image.fromarray(px.astype(np.uint8)[None]).quantize(glass, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    return np.asarray(q)[0], np.array(q.getpalette()[:glass * 3]).reshape(-1, 3)
+    train = px
+    if face is not None:
+        fx, fy, fw, fh = face
+        inside = (P[:, 0] - X0 > fx - fw * .1) & (P[:, 0] - X0 < fx + fw * 1.1) & (P[:, 1] - Y0 > fy - fh * .2) & (P[:, 1] - Y0 < fy + fh * 1.15)
+        train = np.concatenate([px] + [px[inside]] * 6)                     # the face counts seven times
+    q = Image.fromarray(train.astype(np.uint8)[None]).quantize(glass, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    pal = np.array(q.getpalette()[:glass * 3], dtype=np.float32).reshape(-1, 3)
+    idx = np.asarray(Image.fromarray(px.astype(np.uint8)[None]).quantize(palette=q, dither=Image.Dither.NONE))[0]
+    target = pal.copy()
+    if fix:
+        gain, offset = look(R)                                  # lift the brightness only, keep the hue and the
+        lum = lambda c: c @ np.array([.299, .587, .114], np.float32)  # colourfulness, or skin turns orange
+        need = (lum(target) - lum(offset)) / float(lum(gain))
+        pal = np.clip(need[:, None] + (target - lum(target)[:, None]) * 1.25, 0, 255)   # a little colour back for the shading
+    return idx, pal
+
+
+def look(R):
+    """How a marble changes a colour on screen: shown = colour * gain + offset (measured on one cell)."""
+    D = 2 * R
+    cell = D * D * math.sqrt(3) / 2
+    c1, a = sprite((255, 255, 255), R * .97, spec=0); c0, _ = sprite((0, 0, 0), R * .97)
+    gain = c1.sum((0, 1)) / 255 / cell
+    bg = np.array(NIGHT, np.float32) * .62 + 8
+    offset = (c0.sum((0, 1)) + bg * (cell - a.sum())) / cell
+    return gain, offset
 
 
 def order(P, cols, rng):
@@ -63,13 +137,13 @@ def order(P, cols, rng):
     return np.argsort(key, kind='stable')
 
 
-def sprite(rgb, r):
+def sprite(rgb, r, spec=.45):
     s, ss = int(math.ceil(r * 2)) + 2, 4
     y, x = (np.mgrid[0:s * ss, 0:s * ss] + .5) / ss - s / 2
     d = np.hypot(x, y) / r
     a = np.clip((1 - d) * r * 1.2, 0, 1)
     shade = .62 + .5 * np.clip(1 - np.hypot(x + r * .28, y + r * .3) / (r * 1.45), 0, 1)
-    spec = np.exp(-(np.hypot(x + r * .36, y + r * .38) / (r * .26)) ** 2) * .75
+    spec = np.exp(-(np.hypot(x + r * .36, y + r * .38) / (r * .26)) ** 2) * spec
     rim = np.clip((d - .72) / .28, 0, 1) * .3
     c = np.clip(np.array(rgb, np.float32)[None, None] * (shade - rim)[..., None] + 255 * spec[..., None], 0, 255)
     f = lambda m: m.reshape(s, ss, s, ss, -1).mean((1, 3))
@@ -140,11 +214,16 @@ def main():
     ap.add_argument('photo'); ap.add_argument('--video', action='store_true')
     ap.add_argument('--cols', type=int, default=84); ap.add_argument('--glass', type=int, default=24)
     ap.add_argument('--seconds', type=float, default=24.0)
+    ap.add_argument('--face', action='store_true', help='centre on the face and give skin more colours (macOS)')
+    ap.add_argument('--bright', type=float, default=1.0, help='brighten the photo first, e.g. 1.15')
+    ap.add_argument('--raw', action='store_true', help='no colour correction (darker, like the first version)')
+    ap.add_argument('--out', help='output name without extension')
     o = ap.parse_args()
-    base = os.path.splitext(o.photo)[0] + '-marbles'
+    base = o.out or os.path.splitext(o.photo)[0] + '-marbles'
     rng = np.random.default_rng(7)
     P, R = places(o.cols)
-    col, pal = colours(read_photo(o.photo), P, R, o.glass)
+    im, box = read_photo(o.photo, o.face, o.bright)
+    col, pal = colours(im, P, R, o.glass, box, not o.raw)
     spr = [sprite(c, R * .97) for c in pal]
     img = backdrop()
     for i in range(len(P)): stamp(img, spr[col[i]], P[i, 0], P[i, 1])
