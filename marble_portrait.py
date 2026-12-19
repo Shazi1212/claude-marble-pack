@@ -48,7 +48,24 @@ def find_face(im):
     return x * im.width, y * im.height, w * im.width, h * im.height
 
 
-def read_photo(path, face=False, bright=1.0):
+def fit_photo(im):
+    """The whole photo on the board, nothing cut off: the gaps around it are filled with a blurred copy of it."""
+    k = max(BW / im.width, BH / im.height)
+    back = im.resize((math.ceil(im.width * k), math.ceil(im.height * k)), Image.LANCZOS)
+    x, y = (back.width - BW) // 2, (back.height - BH) // 2
+    back = back.crop((x, y, x + BW, y + BH)).filter(ImageFilter.GaussianBlur(40))
+    k = min(BW / im.width, BH / im.height)
+    front = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
+    back.paste(front, ((BW - front.width) // 2, (BH - front.height) // 2))
+    return back
+
+
+def read_photo(path, face=False, bright=1.0, whole=False):
+    if whole:                                                  # the full picture; the face only guides the colours
+        im = fit_photo(ImageOps.exif_transpose(Image.open(path)).convert('RGB'))
+        f = find_face(im) if face else None
+        im = ImageEnhance.Brightness(im).enhance(bright)
+        return ImageEnhance.Color(ImageEnhance.Contrast(im).enhance(1.08)).enhance(1.0), f
     """The photo cut to the board. With face=True the crop is centred on the face, which fills about 40% of the width."""
     im = ImageOps.exif_transpose(Image.open(path)).convert('RGB')
     box = None
@@ -107,7 +124,9 @@ def colours(im, P, R, glass, face=None, fix=True):
         gain, offset = look(R)                                  # lift the brightness only, keep the hue and the
         lum = lambda c: c @ np.array([.299, .587, .114], np.float32)  # colourfulness, or skin turns orange
         need = (lum(target) - lum(offset)) / float(lum(gain))
-        pal = np.clip(need[:, None] + (target - lum(target)[:, None]) * 1.25, 0, 255)   # a little colour back for the shading
+        pal = need[:, None] + (target - lum(target)[:, None]) * 1.25          # a little colour back for the shading
+        over = np.maximum(pal.max(1) - 255, 0)                                # a bright colour that would clip (sky, light skin):
+        pal = np.clip(pal - over[:, None], 0, 255)                            # give up some brightness, keep its colour
     return idx, pal
 
 
@@ -216,13 +235,14 @@ def main():
     ap.add_argument('--seconds', type=float, default=24.0)
     ap.add_argument('--face', action='store_true', help='centre on the face and give skin more colours (macOS)')
     ap.add_argument('--bright', type=float, default=1.0, help='brighten the photo first, e.g. 1.15')
+    ap.add_argument('--whole', action='store_true', help='use the whole photo, nothing cut off (blurred edges fill the gaps)')
     ap.add_argument('--raw', action='store_true', help='no colour correction (darker, like the first version)')
     ap.add_argument('--out', help='output name without extension')
     o = ap.parse_args()
     base = o.out or os.path.splitext(o.photo)[0] + '-marbles'
     rng = np.random.default_rng(7)
     P, R = places(o.cols)
-    im, box = read_photo(o.photo, o.face, o.bright)
+    im, box = read_photo(o.photo, o.face, o.bright, o.whole)
     col, pal = colours(im, P, R, o.glass, box, not o.raw)
     spr = [sprite(c, R * .97) for c in pal]
     img = backdrop()

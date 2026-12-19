@@ -21,6 +21,8 @@ python3 marble_portrait.py my-photo.jpg --video
 
 On a Mac, add `--face`: it finds the face, makes it fill the picture and gives the skin more colours of glass. This makes the biggest difference for people photos.
 
+Add `--whole` with `--face` to keep the whole photo on the board (nothing cropped) while the face still gets the extra colours. Use a higher `--cols` (150 or more) so the face stays readable.
+
 Options: `--cols 120` for more marbles across (sharper, slower), `--glass 12` for fewer colours of glass, `--seconds 15` for a shorter film. Portraits work best with the face in the middle of the photo: the script fills the board from the centre.
 
 ## How it works
